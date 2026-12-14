@@ -29,7 +29,10 @@ vi.mock("firebase/firestore", () => ({
 vi.mock("./readKontriMapping", () => ({ readKontriMapping: mocks.mapping }));
 vi.mock("@/utils/formatDate", () => ({ formatToUTC: () => "2026-10-10" }));
 vi.mock("uuid", () => ({ v4: () => "12345678-1234-1234-1234-123456789012" }));
-import { getNewOrder, prepareKontriRetry } from "./getNewOrder";
+import { getNewOrder as getNewOrderResult, prepareKontriRetry } from "./getNewOrder";
+import { KontriMappingBlockedError } from "@/utils/resolveKontriProduct";
+
+const getNewOrder = async () => (await getNewOrderResult()).order;
 
 const product = { code: "order", orderItemCode: "AK-5-100", orderItemEan: "00123", orderItemAmount: 2, AltumOrderID: null };
 const document = (data = product) => ({ id: "original-document", data: () => data });
@@ -148,9 +151,67 @@ describe("getNewOrder preparation", () => {
         expect(mocks.mail).not.toHaveBeenCalled();
         expect(mocks.transaction).not.toHaveBeenCalled();
     });
-    it("does not persist anything when mapping is blocked", async () => {
+    it("skips a notFound product for this run without persisting a flag and prepares the rest", async () => {
+        const missing = { ...product, code: "missing-order", orderItemCode: "AK-5-999", orderItemEan: "00999" };
+        mocks.getDocs.mockResolvedValue({ empty: false, docs: [document(), { id: "missing-document", data: () => missing }] });
+        const result = await getNewOrderResult();
+        expect(result.order?.products.map((item) => item.fID)).toEqual(["original-document"]);
+        expect(result.order?.OrderedItems).toEqual([{ AltumArticleId: 900, Amount: 2, ClientOrderNumber: "order" }]);
+        expect(result.unmapped).toEqual([expect.objectContaining({ fID: "missing-document", orderItemCode: "AK-5-999" })]);
+        expect(mocks.update).toHaveBeenCalledTimes(1);
+        expect(mocks.update.mock.calls[0][0]).toEqual([{}, "products", "original-document"]);
+        expect(mocks.block).not.toHaveBeenCalled();
+        expect(mocks.mail).not.toHaveBeenCalled();
+    });
+    it("skips products excluded after repeated missing mappings before reading the cache", async () => {
+        mocks.getDocs.mockResolvedValue({
+            empty: false,
+            docs: [document(), { id: "excluded", data: () => ({ ...product, orderItemCode: "AK-5-999", kontriMappingBlocked: true }) }],
+        });
+        const result = await getNewOrderResult();
+        expect(result.order?.products.map((item) => item.fID)).toEqual(["original-document"]);
+        expect(result.unmapped).toEqual([]);
+        mocks.getDocs.mockResolvedValue({ empty: false, docs: [{ id: "excluded", data: () => ({ ...product, kontriMappingBlocked: true }) }] });
+        mocks.mapping.mockClear();
+        expect(await getNewOrderResult()).toEqual({ order: null, unmapped: [] });
+        expect(mocks.mapping).not.toHaveBeenCalled();
+    });
+    it("does not claim a product excluded concurrently after mapping", async () => {
+        mocks.get.mockResolvedValue({ exists: () => true, data: () => ({ ...product, kontriMappingBlocked: true }) });
+        await expect(getNewOrder()).rejects.toThrow("changed");
+        expect(mocks.update).not.toHaveBeenCalled();
+    });
+    it("returns no request but reports products when every product is notFound", async () => {
         mocks.mapping.mockResolvedValue({ version: "version", records: [] });
-        await expect(getNewOrder()).rejects.toThrow();
+        const result = await getNewOrderResult();
+        expect(result.order).toBeNull();
+        expect(result.unmapped.map((item) => item.fID)).toEqual(["original-document"]);
+        expect(mocks.transaction).not.toHaveBeenCalled();
+        expect(mocks.block).not.toHaveBeenCalled();
+    });
+    it("blocks the whole run for ambiguous or invalid mappings and names every blocking product", async () => {
+        mocks.mapping.mockResolvedValue({
+            version: "version",
+            records: [
+                { catalogId: "100", apiId: "900", ean: "00123" },
+                { catalogId: "100", apiId: "901", ean: "00123" },
+            ],
+        });
+        const invalid = { ...product, code: "invalid-order", orderItemCode: "BAD-CODE" };
+        const missing = { ...product, code: "missing-order", orderItemCode: "AK-5-999", orderItemEan: "00999" };
+        mocks.getDocs.mockResolvedValue({
+            empty: false,
+            docs: [document(), { id: "invalid-document", data: () => invalid }, { id: "missing-document", data: () => missing }],
+        });
+        const error = await getNewOrderResult().catch((caught) => caught);
+        expect(error).toBeInstanceOf(KontriMappingBlockedError);
+        expect(error.blocked.map((item: { reason: string; product: { fID: string } }) => [item.reason, item.product.fID])).toEqual([
+            ["ambiguous", "original-document"],
+            ["invalidCode", "invalid-document"],
+        ]);
+        expect(error.message).toContain("ambiguous (objednávka order | AK-5-100 | EAN 00123 | dokument original-document)");
+        expect(error.message).toContain("BAD-CODE");
+        expect(error.message).not.toMatch(/[[{]/);
         expect(mocks.transaction).not.toHaveBeenCalled();
     });
     it("blocks historical references rather than silently replacing them", async () => {

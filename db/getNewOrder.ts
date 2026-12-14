@@ -8,22 +8,29 @@ import { formatToUTC } from "@/utils/formatDate";
 import { v4 as uuidv4 } from "uuid";
 import { doc, getFirestore, runTransaction } from "firebase/firestore";
 import { readKontriMapping } from "./readKontriMapping";
-import { createKontriLookup, resolveKontriProduct } from "@/utils/resolveKontriProduct";
+import { KontriMappingBlockedError, createKontriLookup, resolveKontriProduct } from "@/utils/resolveKontriProduct";
 import { blockKontriEanMismatch } from "@/actions/blockKontriEanMismatch";
 
-export const getNewOrder = async (): Promise<KontriOrder | null> => {
+export type NewOrderResult = {
+    order: KontriOrder | null;
+    // Products absent from the active cache, skipped in this run and left Neobjednáno; the caller counts the misses.
+    unmapped: ShopOrder[];
+};
+
+// notFound products are skipped per run so the rest can be ordered; invalidCode/ambiguous still block the whole run.
+export const getNewOrder = async (): Promise<NewOrderResult> => {
     const q = query(collection(db, "products"), where("AltumOrderID", "==", null));
     const querySnapshot = await getDocs(q);
 
-    if (querySnapshot.empty) return null;
+    if (querySnapshot.empty) return { order: null, unmapped: [] };
 
     const products = querySnapshot.docs
         .map((document) => {
             const data = document.data();
             return { ...data, fID: document.id, date: formatToUTC(data.date as Timestamp) } as ShopOrder;
         })
-        .filter((product) => !product.kontriEanBlocked);
-    if (!products.length) return null;
+        .filter((product) => !product.kontriEanBlocked && !product.kontriMappingBlocked);
+    if (!products.length) return { order: null, unmapped: [] };
     if (products.length > 450) throw new Error("Too many products for atomic Kontri preparation; manual review required.");
     if (products.some((product) => product.RefNumber))
         throw new Error("Historical Kontri references require reconciliation before a new submission.");
@@ -32,19 +39,21 @@ export const getNewOrder = async (): Promise<KontriOrder | null> => {
     const mapping = await readKontriMapping();
     const lookup = createKontriLookup(mapping.records);
     const eligible: ShopOrder[] = [];
+    const unmapped: ShopOrder[] = [];
+    const blocking: { reason: "invalidCode" | "ambiguous"; product: ShopOrder }[] = [];
     for (const product of products) {
         const resolution = resolveKontriProduct(product, lookup);
-        if (resolution.status === "blocked" && resolution.reason === "eanMismatch") {
+        if (resolution.status === "matched") eligible.push(product);
+        else if (resolution.reason === "notFound") unmapped.push(product);
+        else if (resolution.reason === "eanMismatch") {
             const identifier = /^AK-[^-]+-([1-9]\d*)$/.exec(product.orderItemCode)![1];
             const candidates = [...new Set([...(lookup.catalog.get(identifier) ?? []), ...(lookup.api.get(identifier) ?? [])])];
             await blockKontriEanMismatch(product, candidates, mapping.version);
-        } else {
-            if (resolution.status !== "matched") throw new Error(`Blocked Kontri mapping: ${resolution.reason}.`);
-            eligible.push(product);
-        }
+        } else blocking.push({ reason: resolution.reason, product });
     }
-    if (!eligible.length) return null;
-    return prepareOrder(eligible, uuidv4().replace(/-/g, "").slice(0, 16), false, mapping);
+    if (blocking.length) throw new KontriMappingBlockedError(blocking);
+    if (!eligible.length) return { order: null, unmapped };
+    return { order: await prepareOrder(eligible, uuidv4().replace(/-/g, "").slice(0, 16), false, mapping), unmapped };
 };
 
 export const prepareKontriRetry = async (products: ShopOrder[], refNumber: string): Promise<KontriOrder> => {
@@ -84,7 +93,7 @@ const prepareOrder = async (
         const lookup = createKontriLookup(mapping.records);
         prepared = products.map((product) => {
             const resolution = resolveKontriProduct(product, lookup);
-            if (resolution.status !== "matched") throw new Error(`Blocked Kontri mapping: ${resolution.reason}.`);
+            if (resolution.status !== "matched") throw new KontriMappingBlockedError([{ reason: resolution.reason, product }]);
             return {
                 ...product,
                 kontriApiId: resolution.apiId,
@@ -109,6 +118,7 @@ const prepareOrder = async (
                 !snapshot.exists() ||
                 !current ||
                 !!current.kontriEanBlocked ||
+                !!current.kontriMappingBlocked ||
                 (retry ? current?.AltumOrderID !== null && current?.AltumOrderID !== refNumber : current?.AltumOrderID !== null) ||
                 (retry ? current.RefNumber !== refNumber : !!current.RefNumber) ||
                 (retry

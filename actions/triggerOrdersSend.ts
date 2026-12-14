@@ -12,7 +12,9 @@ import { reconcileKontriShortages } from "@/utils/reconcileKontriShortages";
 import ShopOrder from "@/types/ShopOrder";
 import { logKontriError, logKontriEvent, logKontriResponse } from "@/utils/kontriDiagnostics";
 import { KONTRI_RETRY_FAILURE_LIMIT, recordKontriRetryFailure } from "@/db/recordKontriRetryFailure";
+import { KONTRI_MAPPING_MISS_LIMIT, recordKontriMappingMiss } from "@/db/recordKontriMappingMiss";
 import { checkService } from "@/utils/soapClient";
+import { KontriMappingBlockedError, describeKontriProduct } from "@/utils/resolveKontriProduct";
 
 async function notifyOrderProblem(message: string, subject = "[Kontri objednávky] Kontrola zpracování") {
     try {
@@ -287,8 +289,37 @@ export const sendOrders = async ({ checkUnconfirmed = true }: { checkUnconfirmed
                 return { status: "error", message: messages.join(" | ") };
             }
         }
-        const order = await getNewOrder();
-        logKontriEvent("workflow.prepared", order?.RefNumber ?? "", { products: order?.products.length ?? 0 });
+        const { order, unmapped } = await getNewOrder();
+        logKontriEvent("workflow.prepared", order?.RefNumber ?? "", { products: order?.products.length ?? 0, unmapped: unmapped.length });
+        if (unmapped.length) {
+            // Each run counts and emails the miss; the third miss excludes the product from automatic submission.
+            const lines: string[] = [];
+            for (const product of unmapped) {
+                const recorded = await recordKontriMappingMiss(product).catch((error) => {
+                    logKontriError("mapping.notFound.record", "", error);
+                    return undefined;
+                });
+                logKontriEvent("mapping.notFound.skipped", "", {
+                    productId: product.fID ?? "",
+                    orderCode: product.code,
+                    productCode: product.orderItemCode,
+                    misses: recorded?.misses ?? 0,
+                    blocked: !!recorded?.blocked,
+                });
+                const state =
+                    recorded === undefined
+                        ? "počet pokusů se nepodařilo zapsat"
+                        : recorded === null
+                          ? "produkt se mezitím změnil, pokus nebyl započten"
+                          : recorded.blocked
+                            ? `pokus ${recorded.misses}/${KONTRI_MAPPING_MISS_LIMIT}, produkt se nepodařilo automaticky objednat`
+                            : `pokus ${recorded.misses}/${KONTRI_MAPPING_MISS_LIMIT}`;
+                lines.push(`${describeKontriProduct(product)} | ${state}`);
+            }
+            const text = lines.join("\n");
+            messages.push(text + (await notifyOrderProblem(text, "[Kontri objednávky] Chybějící mapování")));
+            failed = true;
+        }
         if (order) {
             const handled = await sendOrderHandler(order);
             const { retryableCode, ...result } =
@@ -305,6 +336,13 @@ export const sendOrders = async ({ checkUnconfirmed = true }: { checkUnconfirmed
         };
     } catch (error) {
         logKontriError("workflow", "", error);
+        if (error instanceof KontriMappingBlockedError)
+            return orderError(
+                [
+                    "Kontri mapování blokuje odeslání nových objednávek (nejednoznačné nebo neplatné ID); nic nebylo odesláno. Vyřešte ručně:",
+                    ...error.blocked.map(({ reason, product }) => `${reason} | ${describeKontriProduct(product)}`),
+                ].join("\n"),
+            );
         return orderError(
             "Příprava nebo ověření Kontri objednávek selhalo. Zkontrolujte diagnostické logy a historické reference; nový požadavek nebyl bezpečně připraven.",
         );

@@ -21,6 +21,8 @@ type ShopOrder = {
     kontriApiId?: string;
     kontriMappingVersion?: string;
     kontriEanBlocked?: boolean;
+    kontriMappingMisses?: number;
+    kontriMappingBlocked?: boolean;
     kontriOrderedAmount?: number;
     kontriRequestJson?: string;
     kontriRequestProductIds?: string[];

@@ -75,6 +75,14 @@ describe("ProductsTable shortage certainty", () => {
         expect(html).toContain('aria-label="Zobrazit Kontri mapování AK-5-100"');
         expect(html).not.toContain("Dotaz [Referenční číslo]");
     });
+    it.each([0, undefined])("shows a missing-feed exclusion alongside Neobjednáno (status %s)", (kontriStatusCode) => {
+        vi.stubGlobal("React", React);
+        const excluded = { ...product, AltumOrderID: null, RefNumber: undefined, kontriStatusCode, kontriMappingBlocked: true };
+        const html = renderToStaticMarkup(<ProductsTable initialShopOrders={[excluded]} />);
+        expect(html).toContain("Chybí v Kontri feedu");
+        expect(html).toContain("Neobjednáno");
+        expect(html).toContain('aria-label="Zobrazit Kontri mapování AK-5-100"');
+    });
     it("shows manual review with the last Kontri code and keeps only the reference lookup", () => {
         vi.stubGlobal("React", React);
         const review = {
