@@ -44,7 +44,7 @@ flowchart TD
     Cron[Vercel cron: GET /api/cron]
     Firestore[(Firestore Lite: products collection)]
     Feed[Shoptet CSV feeds]
-    OrderAPI[Kontri order HTTP API]
+    OrderAPI[GCP server: order POST + SOAP relay]
     SOAP[Kontri SOAP API]
     SMTP[Gmail SMTP]
 
@@ -56,11 +56,11 @@ flowchart TD
     Cron --> Actions
     Actions --> Feed
     Actions --> OrderAPI
-    Actions --> SOAP
+    OrderAPI --> SOAP
     Actions --> SMTP
 ```
 
-The diagram shows code-level calls and configured integrations. Feed URLs and the order HTTP API target are environment-configured; the SOAP WSDL and Firebase project identifiers are in source. The cron route authenticates its request before invoking actions.
+The diagram shows code-level calls and configured integrations. Feed URLs and the GCP server address are environment-configured; Firebase project identifiers are in source. Kontri accepts only verified client IPs, so all Kontri calls go through the GCP server (fixed IP, separate repository `leontyna-order-processor-v2-gcp`), which holds the Kontri SOAP credentials and the WSDL URL. The cron route authenticates its request before invoking actions.
 
 ## 4. Entry Points and Execution Flows
 
@@ -75,9 +75,8 @@ The diagram shows code-level calls and configured integrations. Feed URLs and th
 
 Shoptet CSV transport uses native `fetch` and a Node stream, not the removed `request` package.
 HTTP/body/stream failures reject the import; existing row filters and individual-write handling
-are unchanged. SOAP 1.13.3 uses WHATWG URL parsing and bundled types (Node >=20.19.0).
-Transport regressions are tested in `actions/feedsDownload.test.ts` and `utils/soapTransport.test.ts`
-using mocked imports and a loopback WSDL/Basic Auth round-trip without production operations.
+are unchanged. Transport regressions are tested in `actions/feedsDownload.test.ts` and
+`utils/soapClient.test.ts` using mocked imports and fetch, without production operations.
 
 The separate `GET /api/cron/kontri-feed` endpoint refreshes only the Kontri mapping cache at
 05:55 Europe/Prague using `actions/downloadKontriFeed.ts`. Vercel UTC schedule `55 3,4 * * *`
@@ -111,7 +110,7 @@ The route returns `status`, `message`, and individual `results` (`feeds`, `sendO
 
 ### Status checks
 
-`utils/soapClient.ts` creates a SOAP client against the Kontri WSDL using `KONTRI_API_USER` and `KONTRI_API_PASSWORD`. `actions/checkOrder.ts` queries by Altum order ID; `actions/checkOrderRefNumber.ts` queries by reference number; `actions/checkServiceStatus.ts` calls the service health operation. The UI opens `components/OrderInfoModal.tsx` for successful order responses.
+`utils/soapClient.ts` relays the SOAP operations as JSON POSTs to `/api/kontri/<method>` on the `GCP_SERVER_ADDRESS` origin and returns the parsed SOAP result (`{ result }`); relay errors throw `KontriRelayError` with the relayed code/message. `actions/checkOrder.ts` queries by Altum order ID; `actions/checkOrderRefNumber.ts` queries by reference number; `actions/checkServiceStatus.ts` calls the service health operation. The UI opens `components/OrderInfoModal.tsx` for successful order responses.
 
 Only retrospective order checks use `utils/orderHistory.ts`, using the Shoptet date rather than Kontri submission time: `date >= now - 5 days` for uncertain/unknown queries and their reference members, `date >= now - 3 days` for status `100`/`300`/`301`. Table history, new submission, and the import checkpoint are not restricted by this window. Older records remain untouched by retrospective checks and incomplete saved requests are skipped rather than partially replayed. Both status passes order by date then document ID, use 1000-document pages, and collect all filtered pages before grouping. The status `100` pass checks groups oldest first and stops at the first confirmed unchanged group (assuming Kontri processes new orders in order); failures do not stop it, and the three-hourly full sweep checks every group. The aggregated pass runs only in that sweep and always checks every group. API code `200` and a recognized status are required before writes; a `Nowe` response cannot regress an aggregated order. Results include attempted group and failure counts. Equality/date queries may need composite indexes in deployment.
 
@@ -158,8 +157,8 @@ The enum values for the external order status are in `types/api/CheckOrderRespon
 | Integration                  | Code/configuration                     | Configuration keys or endpoint                                                                                    |
 | ---------------------------- | -------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
 | Shoptet CSV feeds            | `actions/feedsDownload.ts`             | `SHOPTET_URL`, `SHOPTET_URL_SK`; URLs are requested as CSV streams.                                               |
-| Kontri order submission      | `actions/sendOrder.ts`                 | `GCP_SERVER_ADDRESS`; JSON POST endpoint.                                                                         |
-| Kontri order/service queries | `utils/soapClient.ts`                  | Fixed WSDL `https://api.kontri.pl:8866/KontriAPIservice.svc?wsdl`; `KONTRI_API_USER`, `KONTRI_API_PASSWORD`.      |
+| Kontri order submission      | `actions/sendOrder.ts`                 | `GCP_SERVER_ADDRESS`; JSON POST endpoint; optional `KONTRI_PROXY_TOKEN` Bearer header.                            |
+| Kontri order/service queries | `utils/soapClient.ts`                  | `/api/kontri/<method>` on the `GCP_SERVER_ADDRESS` origin; optional `KONTRI_PROXY_TOKEN`. Credentials are on GCP. |
 | Firebase Firestore           | `db/init.ts`                           | `FIREBASE_API_KEY`; Firebase project config also contains source-defined project metadata.                        |
 | Email                        | `actions/sendMail.ts`                  | Gmail SMTP transport; `SMTP_SERVER_USERNAME`, `SMTP_SERVER_PASSWORD`, and `SITE_MAIL_RECIEVER` (source spelling). |
 | Scheduled invocation         | `app/api/cron/route.ts`, `vercel.json` | `CRON_SECRET`; configured every ten minutes at `/api/cron`.                                                       |

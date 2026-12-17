@@ -1,54 +1,30 @@
 "use server";
-import { createClient, BasicAuthSecurity, Client } from "soap";
 import { withKontriSpacing } from "./kontriThrottle";
+import { KontriRelayError, kontriRelayHeaders, kontriRelayUrl } from "./kontriRelay";
 
-const url = "https://api.kontri.pl:8866/KontriAPIservice.svc?wsdl";
-const username = process.env.KONTRI_API_USER!;
-const password = process.env.KONTRI_API_PASSWORD!;
+// The GCP server performs the SOAP call with the Kontri credentials and returns the parsed result unchanged.
+const RELAY_TIMEOUT_MS = 50_000;
 
-let clientPromise: Promise<Client> | null = null;
-
-function createClient_(): Promise<Client> {
-    return new Promise((resolve, reject) => {
-        const options = {
-            wsdl_headers: {
-                Authorization: "Basic " + Buffer.from(username + ":" + password).toString("base64"),
-            },
-        };
-        createClient(url, options, (err, client) => {
-            if (err) {
-                return reject(err);
-            }
-            client.setSecurity(new BasicAuthSecurity(username, password));
-            resolve(client);
-        });
-    });
-}
-
-// The WSDL download is a Kontri request too, so it is loaded once per instance and spaced like other calls.
-function getClient(): Promise<Client> {
-    if (!clientPromise) {
-        clientPromise = withKontriSpacing(createClient_);
-        clientPromise.catch(() => {
-            clientPromise = null;
-        });
-    }
-    return clientPromise;
-}
+type RelayBody = { result?: unknown; error?: { code?: unknown; message?: unknown } };
 
 async function call(method: string, args: object): Promise<any> {
-    const client = await getClient();
-    return withKontriSpacing(
-        () =>
-            new Promise((resolve, reject) => {
-                client[method](args, (err: any, result: any) => {
-                    if (err) {
-                        return reject(err);
-                    }
-                    resolve(result);
-                });
-            }),
-    );
+    const url = kontriRelayUrl(method);
+    return withKontriSpacing(async () => {
+        const response = await fetch(url, {
+            method: "POST",
+            headers: kontriRelayHeaders(),
+            body: JSON.stringify(args),
+            cache: "no-store",
+            signal: AbortSignal.timeout(RELAY_TIMEOUT_MS),
+        });
+        const body = (await response.json().catch(() => null)) as RelayBody | null;
+        if (response.ok && body && typeof body === "object" && "result" in body) return body.result;
+        const error = body?.error;
+        throw new KontriRelayError(
+            typeof error?.message === "string" && error.message ? error.message : `Kontri relay returned HTTP ${response.status}.`,
+            typeof error?.code === "string" && error.code ? error.code : `HTTP_${response.status}`,
+        );
+    });
 }
 
 export async function checkService(): Promise<any> {

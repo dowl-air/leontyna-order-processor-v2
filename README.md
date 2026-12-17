@@ -41,17 +41,23 @@ provision indexes reported by Firestore in the deployment, without removing the 
 Shoptet CSV imports use native `fetch` (`cache: no-store`) and a Node stream passed to the
 existing CSV parser. HTTP failures, missing bodies, and interrupted streams return an import
 error. Row filters and the existing individual-write failure behavior remain unchanged.
-The legacy `request` dependency is removed. Kontri SOAP uses `soap` 1.13.3 with its bundled
-TypeScript definitions and WHATWG URL parsing; the obsolete `@types/soap` stub is removed.
-SOAP requires Node.js 20.19.0 or newer (including the configured Vercel Node.js 24).
-The Docker Node.js 20 image must therefore resolve to at least 20.19.0.
+The legacy `request` dependency is removed.
 
-No deprecation-warning suppression is configured. Regression tests reject calls to `url.parse`
-and exercise WSDL loading, Basic Auth, and a SOAP response against a loopback-only fixture.
-They never call the live Kontri service or write production orders:
+Kontri accepts only verified client IP addresses (code `21` otherwise), and the Vercel egress IP is
+dynamic. The app therefore never calls the Kontri SOAP API directly: `utils/soapClient.ts` POSTs
+JSON to the GCP server (fixed IP, repository `leontyna-order-processor-v2-gcp`) at
+`/api/kontri/CheckStatus`, `/api/kontri/GetOrderStatus` and `/api/kontri/GetOrderStatusByRefNumber`
+on the same origin as `GCP_SERVER_ADDRESS`. The GCP server holds the Kontri SOAP credentials,
+returns `{ result }` with the parsed SOAP result, or an HTTP error with a sanitized
+`{ error: { name, code, message } }`. When `KONTRI_PROXY_TOKEN` is set on the GCP server, both the
+relay and `/api/sendOrder` require `Authorization: Bearer <token>`; the app sends it when the same
+variable is set. Deploy the GCP relay before the app version that uses it.
+
+No deprecation-warning suppression is configured. Transport tests use mocks or loopback-only
+servers and never call the live Kontri service or write production orders:
 
 ```sh
-npm test -- actions/feedsDownload.test.ts utils/soapTransport.test.ts
+npm test -- actions/feedsDownload.test.ts utils/soapClient.test.ts
 ```
 
 ## Order Table Pagination
@@ -371,12 +377,13 @@ returns HTTP 401 without executing operations. An authorized run performs:
 `utils/cronPlan.ts` derives the slots from the run time; a delayed delivery outside its 10-minute
 window waits for the next slot. Runs outside the slots only import and submit new products, without
 Kontri status lookups. Scheduled status passes run even if an earlier operation returns an error
-or throws. Steps run back to back: every Kontri request (SOAP WSDL/calls in `utils/soapClient.ts`
+or throws. Steps run back to back: every Kontri request (SOAP relay calls in `utils/soapClient.ts`
 and the order POST in `actions/sendOrder.ts`) goes through `utils/kontriThrottle.ts`, which keeps
 at least 2200 ms between the end of one response and the next request (Kontri allows one request
 per 2000 ms). The limiter serializes requests within one server instance and releases the queue if a
 request hangs for 60 s; it does not coordinate
-concurrent runs on different instances. The SOAP client and its WSDL are loaded once per instance.
+concurrent runs on different instances. The GCP relay loads the WSDL once per process and also
+spaces its own SOAP calls by 2200 ms.
 The response
 contains `status`, `message`, `plan` (`checks`, `fullSweep`), and `results` with `feeds`, `sendOrders`, `newOrders`, and
 `aggregatedOrders`. Each result retains its operation status/message. Status-check results
